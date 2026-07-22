@@ -34,6 +34,9 @@ function getCached(key) {
 function setCached(key, data) {
   cache.set(key, { data, expires: Date.now() + CACHE_TTL_MS });
 }
+function setCachedWithTtl(key, data, ttlMs) {
+  cache.set(key, { data, expires: Date.now() + ttlMs });
+}
 
 async function finnhubGet(path, params = {}) {
   const url = new URL(BASE + path);
@@ -167,6 +170,104 @@ app.get("/api/tickers", async (req, res) => {
   } catch (err) {
     console.error(err);
     res.status(502).json({ error: "No se pudieron obtener cotizaciones" });
+  }
+});
+
+// Búsqueda libre: resuelve el nombre/empresa a un símbolo real y trae sus noticias.
+app.get("/api/search", async (req, res) => {
+  const q = (req.query.q || "").trim();
+  if (!q) return res.status(400).json({ error: "Falta el parámetro q" });
+
+  const cacheKey = `search:${q.toLowerCase()}`;
+  const cached = getCached(cacheKey);
+  if (cached) return res.json(cached);
+
+  try {
+    const result = await finnhubGet("/search", { q });
+    const match = (result.result || []).find((r) => r.type === "Common Stock") || result.result?.[0];
+    if (!match) return res.json([]);
+
+    const from = isoDaysAgo(10);
+    const to = isoDaysAgo(0);
+    const [news, sentiment] = await Promise.all([
+      finnhubGet("/company-news", { symbol: match.symbol, from, to }).catch(() => []),
+      finnhubGet("/news-sentiment", { symbol: match.symbol }).catch(() => null),
+    ]);
+    const score = sentiment?.sentiment ? Math.round(sentiment.sentiment.bullishPercent * 100) : null;
+
+    const mapped = news.slice(0, 9).map((n) => ({
+      id: `${match.symbol}-${n.id}`,
+      category: "todas",
+      title: n.headline,
+      source: n.source,
+      time: new Date(n.datetime * 1000).toISOString(),
+      summary: n.summary,
+      score,
+    }));
+
+    setCached(cacheKey, mapped);
+    res.json(mapped);
+  } catch (err) {
+    console.error(err);
+    res.status(502).json({ error: "No se pudo completar la búsqueda" });
+  }
+});
+
+// Calendario económico de EE. UU.: Finnhub no lo ofrece de forma fiable en el plan gratuito,
+// así que aquí usamos la API de Claude con búsqueda web (requiere tu propia ANTHROPIC_API_KEY).
+// Se cachea 12h porque estos datos casi no cambian en el día y cada llamada tiene coste.
+const ANTHROPIC_KEY = process.env.ANTHROPIC_API_KEY;
+const ECON_CACHE_TTL_MS = 12 * 60 * 60 * 1000;
+
+function econCalendarPrompt() {
+  return `Busca en la web el calendario económico de Estados Unidos para los próximos 7 días (IPC, nóminas no agrícolas, decisión de tasas de la Reserva Federal, PIB, ventas minoristas, solicitudes de desempleo, etc.). Devuelve EXCLUSIVAMENTE un array JSON (sin texto adicional, sin markdown) con máximo 8 eventos, cada uno con este formato exacto:
+{"date": string (ej. "18 jul"), "time": string (hora aproximada, ej. "14:30" o "Todo el día"), "event": string (nombre del indicador en español), "importance": "alta" | "media" | "baja"}
+Ordena por fecha ascendente. Responde ÚNICAMENTE con el array JSON, nada más.`;
+}
+
+app.get("/api/economic-calendar", async (req, res) => {
+  if (!ANTHROPIC_KEY) {
+    return res.status(501).json({
+      error: "Calendario económico no configurado: falta ANTHROPIC_API_KEY en el servidor.",
+    });
+  }
+
+  const cacheKey = "econ-calendar";
+  const cached = getCached(cacheKey);
+  if (cached) return res.json(cached);
+
+  try {
+    const response = await fetch("https://api.anthropic.com/v1/messages", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "x-api-key": ANTHROPIC_KEY,
+        "anthropic-version": "2023-06-01",
+      },
+      body: JSON.stringify({
+        model: "claude-sonnet-5",
+        max_tokens: 1024,
+        messages: [{ role: "user", content: econCalendarPrompt() }],
+        tools: [{ type: "web_search_20250305", name: "web_search" }],
+      }),
+    });
+    if (!response.ok) throw new Error(`Anthropic API respondió ${response.status}`);
+    const data = await response.json();
+    const text = (data.content || [])
+      .filter((b) => b.type === "text")
+      .map((b) => b.text)
+      .join("\n");
+    const cleaned = text.replace(/```json/gi, "").replace(/```/g, "").trim();
+    const start = cleaned.indexOf("[");
+    const end = cleaned.lastIndexOf("]");
+    if (start === -1 || end === -1) throw new Error("Formato inesperado de respuesta");
+    const events = JSON.parse(cleaned.slice(start, end + 1));
+
+    setCachedWithTtl(cacheKey, events, ECON_CACHE_TTL_MS);
+    res.json(events);
+  } catch (err) {
+    console.error(err);
+    res.status(502).json({ error: "No se pudo obtener el calendario económico" });
   }
 });
 
