@@ -55,7 +55,15 @@ function isoDaysAgo(n) {
   return d.toISOString().slice(0, 10);
 }
 
-// Noticias generales de mercado o de divisas (sin ticker asociado -> sin score de sentimiento).
+// Convierte el % de variación diaria del precio en un score 0-100 para el semáforo.
+// dp=0% -> 50 (neutral). Escala x8 para que movimientos típicos (±2-6%) crucen las zonas.
+function scoreFromChangePercent(dp) {
+  if (typeof dp !== "number" || Number.isNaN(dp)) return null;
+  const score = Math.round(50 + dp * 8);
+  return Math.max(0, Math.min(100, score));
+}
+
+// Noticias generales de mercado o de divisas (sin ticker asociado -> sin score).
 async function getGeneralNews(finnhubCategory, ourCategory) {
   const cacheKey = `general:${finnhubCategory}`;
   const cached = getCached(cacheKey);
@@ -69,14 +77,14 @@ async function getGeneralNews(finnhubCategory, ourCategory) {
     source: n.source,
     time: new Date(n.datetime * 1000).toISOString(),
     summary: n.summary,
-    score: null, // Finnhub no asocia sentimiento a noticias generales/forex
+    score: null,
   }));
 
   setCached(cacheKey, mapped);
   return mapped;
 }
 
-// Noticias por sector: junta company-news + news-sentiment por cada ticker de la cesta.
+// Noticias por sector: junta company-news + variación de precio por cada ticker de la cesta.
 async function getSectorNews(sector) {
   const cacheKey = `sector:${sector}`;
   const cached = getCached(cacheKey);
@@ -88,14 +96,12 @@ async function getSectorNews(sector) {
 
   const perTicker = await Promise.all(
     tickers.map(async (symbol) => {
-      const [news, sentiment] = await Promise.all([
+      const [news, quote] = await Promise.all([
         finnhubGet("/company-news", { symbol, from, to }).catch(() => []),
-        finnhubGet("/news-sentiment", { symbol }).catch(() => null),
+        finnhubGet("/quote", { symbol }).catch(() => null),
       ]);
 
-      const score = sentiment?.sentiment
-        ? Math.round(sentiment.sentiment.bullishPercent * 100)
-        : null;
+      const score = scoreFromChangePercent(quote?.dp);
 
       return news.slice(0, 3).map((n) => ({
         id: `${symbol}-${n.id}`,
@@ -184,16 +190,22 @@ app.get("/api/search", async (req, res) => {
 
   try {
     const result = await finnhubGet("/search", { q });
-    const match = (result.result || []).find((r) => r.type === "Common Stock") || result.result?.[0];
+    const candidates = result.result || [];
+    // Prioriza el ticker principal de EE. UU. (sin sufijo de bolsa como ".MX" o ".DE"),
+    // porque Finnhub suele tener más cobertura de noticias para esos.
+    const match =
+      candidates.find((r) => r.type === "Common Stock" && !r.symbol.includes(".")) ||
+      candidates.find((r) => r.type === "Common Stock") ||
+      candidates[0];
     if (!match) return res.json([]);
 
-    const from = isoDaysAgo(10);
+    const from = isoDaysAgo(14);
     const to = isoDaysAgo(0);
-    const [news, sentiment] = await Promise.all([
+    const [news, quote] = await Promise.all([
       finnhubGet("/company-news", { symbol: match.symbol, from, to }).catch(() => []),
-      finnhubGet("/news-sentiment", { symbol: match.symbol }).catch(() => null),
+      finnhubGet("/quote", { symbol: match.symbol }).catch(() => null),
     ]);
-    const score = sentiment?.sentiment ? Math.round(sentiment.sentiment.bullishPercent * 100) : null;
+    const score = scoreFromChangePercent(quote?.dp);
 
     const mapped = news.slice(0, 9).map((n) => ({
       id: `${match.symbol}-${n.id}`,
@@ -220,9 +232,9 @@ const ANTHROPIC_KEY = process.env.ANTHROPIC_API_KEY;
 const ECON_CACHE_TTL_MS = 12 * 60 * 60 * 1000;
 
 function econCalendarPrompt() {
-  return `Busca en la web el calendario económico de Estados Unidos para los próximos 7 días (IPC, nóminas no agrícolas, decisión de tasas de la Reserva Federal, PIB, ventas minoristas, solicitudes de desempleo, etc.). Devuelve EXCLUSIVAMENTE un array JSON (sin texto adicional, sin markdown) con máximo 8 eventos, cada uno con este formato exacto:
-{"date": string (ej. "18 jul"), "time": string (hora aproximada, ej. "14:30" o "Todo el día"), "event": string (nombre del indicador en español), "importance": "alta" | "media" | "baja"}
-Ordena por fecha ascendente. Responde ÚNICAMENTE con el array JSON, nada más.`;
+  return `Search the web for the US economic calendar for the next 7 days (CPI, non-farm payrolls, Fed rate decision, GDP, retail sales, jobless claims, etc.). Return ONLY a JSON array (no extra text, no markdown) with at most 8 events, each with exactly this format:
+{"date": string (e.g. "Jul 18"), "time": string (approximate time, e.g. "14:30" or "All day"), "event": string (indicator name in English), "importance": "high" | "medium" | "low"}
+Sort by date ascending. Respond with ONLY the JSON array, nothing else.`;
 }
 
 app.get("/api/economic-calendar", async (req, res) => {
