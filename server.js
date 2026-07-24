@@ -44,6 +44,7 @@ async function finnhubGet(path, params = {}) {
   url.searchParams.set("token", FINNHUB_KEY);
   const response = await fetch(url);
   if (!response.ok) {
+    console.error(`Finnhub GET ${path} failed: ${response.status}`);
     throw new Error(`Finnhub ${path} devolvió ${response.status}`);
   }
   return response.json();
@@ -63,13 +64,19 @@ function scoreFromChangePercent(dp) {
   return Math.max(0, Math.min(100, score));
 }
 
-// Noticias generales de mercado o de divisas (sin ticker asociado -> sin score).
-async function getGeneralNews(finnhubCategory, ourCategory) {
+// Noticias generales de mercado o de divisas. Usan un "termómetro" (índice o par de referencia)
+// como aproximación de score, ya que no están ligadas a una sola empresa.
+async function getGeneralNews(finnhubCategory, ourCategory, proxySymbol) {
   const cacheKey = `general:${finnhubCategory}`;
   const cached = getCached(cacheKey);
   if (cached) return cached;
 
-  const items = await finnhubGet("/news", { category: finnhubCategory });
+  const [items, quote] = await Promise.all([
+    finnhubGet("/news", { category: finnhubCategory }),
+    proxySymbol ? finnhubGet("/quote", { symbol: proxySymbol }).catch(() => null) : Promise.resolve(null),
+  ]);
+  const score = quote ? scoreFromChangePercent(quote.dp) : null;
+
   const mapped = items.slice(0, 12).map((n) => ({
     id: `${finnhubCategory}-${n.id}`,
     category: ourCategory,
@@ -77,10 +84,10 @@ async function getGeneralNews(finnhubCategory, ourCategory) {
     source: n.source,
     time: new Date(n.datetime * 1000).toISOString(),
     summary: n.summary,
-    score: null,
+    score,
   }));
 
-  setCached(cacheKey, mapped);
+  if (mapped.length > 0) setCached(cacheKey, mapped);
   return mapped;
 }
 
@@ -120,7 +127,7 @@ async function getSectorNews(sector) {
     .sort((a, b) => new Date(b.time) - new Date(a.time))
     .slice(0, 9);
 
-  setCached(cacheKey, merged);
+  if (merged.length > 0) setCached(cacheKey, merged);
   return merged;
 }
 
@@ -129,9 +136,9 @@ app.get("/api/news", async (req, res) => {
   try {
     let data;
     if (category === "todas") {
-      data = await getGeneralNews("general", "todas");
+      data = await getGeneralNews("general", "todas", "SPY");
     } else if (category === "divisas") {
-      data = await getGeneralNews("forex", "divisas");
+      data = await getGeneralNews("forex", "divisas", "OANDA:EUR_USD");
     } else if (TICKER_BASKETS[category]) {
       data = await getSectorNews(category);
     } else {
@@ -217,7 +224,7 @@ app.get("/api/search", async (req, res) => {
       score,
     }));
 
-    setCached(cacheKey, mapped);
+    if (mapped.length > 0) setCached(cacheKey, mapped);
     res.json(mapped);
   } catch (err) {
     console.error(err);
