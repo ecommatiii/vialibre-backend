@@ -22,9 +22,18 @@ const TICKER_BASKETS = {
   estetica: ["EL", "COTY", "ULTA", "LVMUY"],
 };
 
+// Un solo símbolo de referencia por sector para calcular el score (en vez de uno por empresa):
+// reduce a la mitad las peticiones a Finnhub por pestaña.
+const SECTOR_PROXY = {
+  tecnologia: "QQQ",
+  inmobiliario: "VNQ",
+  "materias-primas": "DBC",
+  estetica: "EL",
+};
+
 // Cache simple en memoria para no agotar la cuota de la API con cada visita.
 const cache = new Map();
-const CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutos
+const CACHE_TTL_MS = 15 * 60 * 1000; // 15 minutos
 
 function getCached(key) {
   const hit = cache.get(key);
@@ -38,11 +47,17 @@ function setCachedWithTtl(key, data, ttlMs) {
   cache.set(key, { data, expires: Date.now() + ttlMs });
 }
 
-async function finnhubGet(path, params = {}) {
+// Si Finnhub devuelve 429 (demasiadas peticiones), espera un poco y reintenta antes de rendirse.
+async function finnhubGet(path, params = {}, attempt = 0) {
   const url = new URL(BASE + path);
   Object.entries(params).forEach(([k, v]) => url.searchParams.set(k, v));
   url.searchParams.set("token", FINNHUB_KEY);
   const response = await fetch(url);
+
+  if (response.status === 429 && attempt < 2) {
+    await new Promise((r) => setTimeout(r, 1200 * (attempt + 1)));
+    return finnhubGet(path, params, attempt + 1);
+  }
   if (!response.ok) {
     console.error(`Finnhub GET ${path} failed: ${response.status}`);
     throw new Error(`Finnhub ${path} devolvió ${response.status}`);
@@ -91,26 +106,27 @@ async function getGeneralNews(finnhubCategory, ourCategory, proxySymbol) {
   return mapped;
 }
 
-// Noticias por sector: junta company-news + variación de precio por cada ticker de la cesta.
+// Noticias por sector: junta company-news de la cesta + una sola variación de precio de referencia.
 async function getSectorNews(sector) {
   const cacheKey = `sector:${sector}`;
   const cached = getCached(cacheKey);
   if (cached) return cached;
 
   const tickers = TICKER_BASKETS[sector];
+  const proxySymbol = SECTOR_PROXY[sector];
   const from = isoDaysAgo(7);
   const to = isoDaysAgo(0);
 
-  const perTicker = await Promise.all(
-    tickers.map(async (symbol) => {
-      const [news, quote] = await Promise.all([
-        finnhubGet("/company-news", { symbol, from, to }).catch(() => []),
-        finnhubGet("/quote", { symbol }).catch(() => null),
-      ]);
+  const [newsLists, quote] = await Promise.all([
+    Promise.all(tickers.map((symbol) => finnhubGet("/company-news", { symbol, from, to }).catch(() => []))),
+    proxySymbol ? finnhubGet("/quote", { symbol: proxySymbol }).catch(() => null) : Promise.resolve(null),
+  ]);
 
-      const score = scoreFromChangePercent(quote?.dp);
+  const score = scoreFromChangePercent(quote?.dp);
 
-      return news.slice(0, 3).map((n) => ({
+  const merged = tickers
+    .flatMap((symbol, i) =>
+      newsLists[i].slice(0, 3).map((n) => ({
         id: `${symbol}-${n.id}`,
         category: sector,
         title: n.headline,
@@ -118,12 +134,8 @@ async function getSectorNews(sector) {
         time: new Date(n.datetime * 1000).toISOString(),
         summary: n.summary,
         score,
-      }));
-    })
-  );
-
-  const merged = perTicker
-    .flat()
+      }))
+    )
     .sort((a, b) => new Date(b.time) - new Date(a.time))
     .slice(0, 9);
 
