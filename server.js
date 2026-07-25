@@ -167,8 +167,8 @@ app.get("/api/news", async (req, res) => {
 const TICKER_TAPE = [
   { label: "S&P 500 (SPY)", symbol: "SPY" },
   { label: "Nasdaq 100 (QQQ)", symbol: "QQQ" },
-  { label: "Oro (GLD)", symbol: "GLD" },
-  { label: "Petróleo (USO)", symbol: "USO" },
+  { label: "Gold (GLD)", symbol: "GLD" },
+  { label: "Oil (USO)", symbol: "USO" },
   { label: "EUR/USD", symbol: "OANDA:EUR_USD" },
   { label: "Bitcoin", symbol: "BINANCE:BTCUSDT" },
 ];
@@ -241,6 +241,33 @@ app.get("/api/search", async (req, res) => {
   } catch (err) {
     console.error(err);
     res.status(502).json({ error: "No se pudo completar la búsqueda" });
+  }
+});
+
+// Resuelve un nombre/empresa a su símbolo, para el buscador del gráfico (una sola llamada, sin noticias).
+app.get("/api/resolve-symbol", async (req, res) => {
+  const q = (req.query.q || "").trim();
+  if (!q) return res.status(400).json({ error: "Falta el parámetro q" });
+
+  const cacheKey = `resolve:${q.toLowerCase()}`;
+  const cached = getCached(cacheKey);
+  if (cached) return res.json(cached);
+
+  try {
+    const result = await finnhubGet("/search", { q });
+    const candidates = result.result || [];
+    const match =
+      candidates.find((r) => r.type === "Common Stock" && !r.symbol.includes(".")) ||
+      candidates.find((r) => r.type === "Common Stock") ||
+      candidates[0];
+    if (!match) return res.json(null);
+
+    const data = { symbol: match.symbol, description: match.description };
+    setCached(cacheKey, data);
+    res.json(data);
+  } catch (err) {
+    console.error(err);
+    res.status(502).json({ error: "No se pudo resolver el símbolo" });
   }
 });
 
